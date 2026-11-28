@@ -5,7 +5,15 @@ MIDI StreamDeck — Versione Definitiva: Foto Interattiva + Macro + Calibrazione
 
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
-import threading, json, subprocess, os, sys, time, queue, logging
+import threading, json, subprocess, os, sys, time, queue, logging, math
+
+# pythonw non fornisce stream standard: reindirizzali a devnull così i
+# fallback di logging/print non possono far terminare l'app in avvio.
+if sys.stdout is None:
+    sys.stdout = open(os.devnull, "w", encoding="utf-8")
+if sys.stderr is None:
+    sys.stderr = open(os.devnull, "w", encoding="utf-8")
+from collections import deque
 from pathlib import Path
 from PIL import Image, ImageTk
 
@@ -36,6 +44,171 @@ except ImportError:
     TRAY_OK = False
 
 import ctypes as _ctypes, sys as _sys, time as _time_mod
+
+# Core Audio è disponibile solo su Windows; il modulo resta importabile altrove.
+PYCAW_OK = False
+_comtypes = None
+_AudioUtilities = None
+_IAudioEndpointVolume = None
+_comtypes_cast = None
+_comtypes_pointer = None
+if sys.platform == "win32":
+    try:
+        import comtypes as _comtypes
+        from comtypes import cast as _comtypes_cast, POINTER as _comtypes_pointer
+        from pycaw.pycaw import AudioUtilities as _AudioUtilities, IAudioEndpointVolume as _IAudioEndpointVolume
+        PYCAW_OK = True
+    except ImportError:
+        _comtypes = None
+        _AudioUtilities = None
+        _IAudioEndpointVolume = None
+
+
+def cc_to_volume(value):
+    """Converte un CC assoluto (0..127) in volume normalizzato (0.0..1.0)."""
+    return max(0, min(127, int(value))) / 127.0
+
+
+def decode_relative_cc(value):
+    """Decodifica CC relativo standard: 1..63 su, 65..127 giù, 0/64 fermo."""
+    value = max(0, min(127, int(value)))
+    if value == 0 or value == 64:
+        return 0
+    return value if value < 64 else value - 128
+
+
+class VolumeCommandWorker:
+    """Serializza le modifiche volume e accorpa i CC assoluti troppo ravvicinati."""
+    def __init__(self):
+        self._condition = threading.Condition()
+        self._commands = deque()
+        self._stopping = False
+        self._thread = threading.Thread(target=self._run, name="volume-audio", daemon=True)
+        self._last_action = 0.0
+        self._fallback_remainder = 0.0
+        self._last_cc = None
+        self._warned = False
+
+    def start(self):
+        self._thread.start()
+
+    def submit_absolute(self, cc):
+        with self._condition:
+            if self._stopping:
+                return
+            self._commands = deque(item for item in self._commands if item[0] != "absolute")
+            self._commands.append(("absolute", max(0, min(127, int(cc)))))
+            self._condition.notify()
+
+    def submit_relative(self, steps):
+        steps = int(steps)
+        if not steps:
+            return
+        with self._condition:
+            if self._stopping:
+                return
+            if self._commands and self._commands[-1][0] == "relative":
+                mode, old = self._commands.pop()
+                self._commands.append((mode, old + steps))
+            else:
+                self._commands.append(("relative", steps))
+            self._condition.notify()
+
+    def stop(self):
+        with self._condition:
+            self._stopping = True
+            self._condition.notify_all()
+
+    def join(self, timeout=None):
+        if self._thread.is_alive() and threading.current_thread() is not self._thread:
+            self._thread.join(timeout)
+
+    def _fallback_keys(self, direction, count):
+        vk = 0xAF if direction > 0 else 0xAE  # VK_VOLUME_UP / VK_VOLUME_DOWN
+        user32 = _ctypes.windll.user32
+        for _ in range(max(1, min(64, count))):
+            user32.keybd_event(vk, 0, 0, 0)
+            user32.keybd_event(vk, 0, 2, 0)
+
+    @staticmethod
+    def _default_endpoint():
+        # Riacquisisce l'endpoint default ad ogni modifica, utile quando Windows
+        # cambia uscita audio mentre l'app è aperta.
+        device = _AudioUtilities.GetSpeakers()
+        endpoint = getattr(device, "EndpointVolume", None)
+        if endpoint is not None:
+            return endpoint
+        interface = device.Activate(
+            _IAudioEndpointVolume._iid_, _comtypes.CLSCTX_ALL, None)
+        return _comtypes_cast(interface, _comtypes_pointer(_IAudioEndpointVolume))
+
+    def _set_absolute(self, cc):
+        self._last_cc = cc
+        if PYCAW_OK:
+            try:
+                self._default_endpoint().SetMasterVolumeLevelScalar(cc_to_volume(cc), None)
+                return
+            except Exception:
+                logger.exception("Core Audio non disponibile per il dispositivo predefinito; uso i tasti volume")
+        if sys.platform == "win32":
+            # I tasti di sistema sono incrementali; accumula la frazione tra CC
+            # successivi, per non perdere i piccoli movimenti del potenziometro.
+            previous = getattr(self, "_fallback_previous_cc", 0)
+            self._fallback_remainder += (cc - previous) * 50.0 / 127.0
+            self._fallback_previous_cc = cc
+            steps = int(self._fallback_remainder)
+            self._fallback_remainder -= steps
+            if steps:
+                self._fallback_keys(1 if steps > 0 else -1, abs(steps))
+        elif not self._warned:
+            logger.warning("Volume master disponibile solo su Windows")
+            self._warned = True
+
+    def _set_relative(self, steps):
+        if PYCAW_OK:
+            try:
+                endpoint = self._default_endpoint()
+                current = float(endpoint.GetMasterVolumeLevelScalar())
+                endpoint.SetMasterVolumeLevelScalar(max(0.0, min(1.0, current + steps * 0.02)), None)
+                return
+            except Exception:
+                logger.exception("Core Audio non disponibile per CC relativo; uso i tasti volume")
+        if sys.platform == "win32":
+            self._fallback_keys(1 if steps > 0 else -1, abs(steps))
+
+    def _run(self):
+        com_initialized = False
+        if sys.platform == "win32" and _comtypes is not None:
+            try:
+                _comtypes.CoInitialize()
+                com_initialized = True
+            except Exception:
+                logger.exception("Inizializzazione COM fallita nel worker volume")
+        try:
+            while True:
+                with self._condition:
+                    while not self._commands and not self._stopping:
+                        self._condition.wait()
+                    if self._stopping and not self._commands:
+                        return
+                    mode, value = self._commands.popleft()
+                delay = 0.015 - (time.monotonic() - self._last_action)
+                if delay > 0:
+                    time.sleep(delay)
+                try:
+                    if mode == "absolute":
+                        self._set_absolute(value)
+                    else:
+                        self._set_relative(value)
+                except Exception:
+                    logger.exception("Errore imprevisto nel worker del volume (%s)", mode)
+                self._last_action = time.monotonic()
+        finally:
+            if com_initialized:
+                try:
+                    _comtypes.CoUninitialize()
+                except Exception:
+                    logger.exception("Chiusura COM fallita nel worker volume")
 
 _VK = {
     'ctrl':0x11,'control':0x11,'shift':0x10,'alt':0x12,'win':0x5B,
@@ -122,7 +295,8 @@ def _press_media(key: str, repeats=1):
         logger.error("Impossibile inviare il volume: piattaforma non Windows e pyautogui non disponibile")
 
 # ── Impostazioni Costanti ─────────────────────────────────────────────────────
-BASE_DIR = Path(__file__).parent
+BASE_DIR = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
+RESOURCE_DIR = Path(getattr(sys, "_MEIPASS", BASE_DIR))
 SAVE_FILE = BASE_DIR / "streamdeck_config.json"
 PROFILES_FILE = BASE_DIR / "profiles.json"
 if os.name == "nt":
@@ -210,7 +384,7 @@ DEFAULT_PAD_COORDS = {
 
 MODELS = {
     "inverted": {
-        "name": "MPD218 Inverted (manopole 5-6 in basso)",
+        "name": "MPD218 Inverted (manopole 5-6 in alto)",
         "image": "mpd218_inverted.png",
         "crop": None,
         "knob_coords": {
@@ -223,16 +397,16 @@ MODELS = {
         },
     },
     "standard": {
-        "name": "MPD218 Standard (manopole 5-6 in alto)",
+        "name": "MPD218 Standard (manopole 5-6 in basso)",
         "image": "mpd218_standard.png",
         "crop": None,
         "knob_coords": {
-            "k4": (80, 94, 110, 128),
-            "k5": (145, 96, 175, 126),
+            "k0": (80, 94, 110, 128),
+            "k1": (145, 96, 175, 126),
             "k2": (83, 171, 113, 201),
             "k3": (145, 173, 175, 203),
-            "k0": (81, 248, 111, 278),
-            "k1": (144, 245, 174, 275),
+            "k4": (81, 248, 111, 278),
+            "k5": (144, 245, 174, 275),
         },
     },
 }
@@ -254,34 +428,77 @@ COLORS = {
 
 # ══════════════════════════════════════════════════════════════════════════════
 def load_model_image(model_data):
-    img = Image.open(BASE_DIR / model_data["image"])
+    img = Image.open(RESOURCE_DIR / model_data["image"])
     if model_data.get("crop"):
         img = img.crop(model_data["crop"])
     img = img.resize((550, 450))
     return img
 
 
+def knob_layout_for_coordinates(knob_coordinates, model_name="inverted"):
+    """Restituisce l'ordine logico dei knob, determinato dal modello selezionato."""
+    model_rows = {
+        # Inverted: Manopole 5-6 in alto; standard: Manopole 1-2 in alto.
+        "inverted": (("k4", "k5"), ("k2", "k3"), ("k0", "k1")),
+        "standard": (("k0", "k1"), ("k2", "k3"), ("k4", "k5")),
+    }
+    rows = model_rows.get(model_name, model_rows["inverted"])
+    return [(key, row, col) for row, pair in enumerate(rows)
+            for col, key in enumerate(pair)]
+
+
+def normalize_knob_coordinates_for_model(knob_coordinates, model_name):
+    """Corregge coordinate standard storiche che avevano 5-6 sopra invece di 1-2."""
+    result = dict(knob_coordinates)
+    if model_name not in ("standard", "inverted"):
+        return result
+    top_pair, bottom_pair = (("k0", "k1"), ("k4", "k5")) if model_name == "standard" else (("k4", "k5"), ("k0", "k1"))
+    try:
+        top_y = sum((result[k][1] + result[k][3]) / 2 for k in top_pair) / 2
+        bottom_y = sum((result[k][1] + result[k][3]) / 2 for k in bottom_pair) / 2
+        if top_y > bottom_y:
+            for top_key, bottom_key in zip(top_pair, bottom_pair):
+                result[top_key], result[bottom_key] = result[bottom_key], result[top_key]
+    except (KeyError, TypeError, IndexError):
+        pass
+    return result
+
+
 def load_coords_for_model(model_name):
+    """Carica coordinate compatibili con i JSON esistenti, ignorando dati malformati."""
+    if model_name not in MODELS:
+        model_name = "inverted"
     pad_file = BASE_DIR / f"pad_coordinates_{model_name}.json"
     knob_file = BASE_DIR / f"knob_coordinates_{model_name}.json"
-    
-    pads = dict(DEFAULT_PAD_COORDS)
-    if pad_file.exists():
+
+    def read_coordinates(path, defaults, expected_prefix):
+        if not path.exists():
+            return dict(defaults)
         try:
-            data = json.loads(pad_file.read_text())
-            pads = {k: tuple(v) for k, v in data.items()}
-        except Exception as e:
-            logger.exception("Impossibile caricare coordinate pad da %s: %s", pad_file, e)
-    
-    knobs = dict(MODELS[model_name]["knob_coords"])
-    if knob_file.exists():
-        try:
-            data = json.loads(knob_file.read_text())
-            knobs = {k: tuple(v) for k, v in data.items()}
-        except Exception as e:
-            logger.exception("Impossibile caricare coordinate knob da %s: %s", knob_file, e)
-    
-    return pads, knobs
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                raise ValueError("la radice JSON deve essere un oggetto")
+            result = dict(defaults)
+            for key, value in raw.items():
+                if (not isinstance(key, str) or not key.startswith(expected_prefix)
+                        or not isinstance(value, (list, tuple)) or len(value) != 4
+                        or any(not isinstance(n, (int, float)) or not math.isfinite(n) for n in value)):
+                    logger.warning("Coordinata non valida ignorata in %s: %r", path, key)
+                    continue
+                x1, y1, x2, y2 = map(int, value)
+                if x2 <= x1 or y2 <= y1:
+                    logger.warning("Rettangolo non valido ignorato in %s: %r", path, key)
+                    continue
+                result[key] = (x1, y1, x2, y2)
+            return result
+        except (OSError, UnicodeError, json.JSONDecodeError, ValueError, TypeError) as exc:
+            logger.warning("Coordinate illeggibili in %s; uso i valori predefiniti: %s", path, exc)
+            return dict(defaults)
+
+    pad_coordinates = read_coordinates(pad_file, DEFAULT_PAD_COORDS, "p")
+    knob_coordinates = read_coordinates(knob_file, MODELS[model_name]["knob_coords"], "k")
+    knob_coordinates = normalize_knob_coordinates_for_model(knob_coordinates, model_name)
+    return pad_coordinates, knob_coordinates
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -613,22 +830,31 @@ class App:
         self._knob_timer_ids = {}
         
         self.current_model = "inverted"
-        if MODEL_FILE.exists():
-            saved = MODEL_FILE.read_text().strip()
-            if saved in MODELS:
-                self.current_model = saved
+        try:
+            saved = MODEL_FILE.read_text(encoding="utf-8").strip() if MODEL_FILE.exists() else ""
+        except (OSError, UnicodeError) as exc:
+            logger.warning("Impossibile leggere il modello salvato: %s", exc)
+            saved = ""
+        if saved in MODELS:
+            self.current_model = saved
         else:
             chosen = ModelChooser.ask(self.root, self.current_model)
             if chosen in MODELS:
                 self.current_model = chosen
-            MODEL_FILE.write_text(self.current_model)
+            try:
+                self._atomic_write_text(MODEL_FILE, self.current_model)
+            except OSError as exc:
+                logger.warning("Impossibile salvare il modello selezionato: %s", exc)
         
         self.coordinates, self.knob_coordinates = load_coords_for_model(self.current_model)
 
         self._load_profiles()
         self._load_knob_cc_map()
         self._ui()
+        self._profile_path_var.set(str(PROFILES_FILE.parent))
         self.root.after(25, self._drain_ui_events)
+        self._volume_worker = VolumeCommandWorker()
+        self._volume_worker.start()
         self._start_midi()
         if START_IN_TRAY or self.start_minimized:
             if TRAY_OK:
@@ -777,6 +1003,11 @@ class App:
 
     def _minimize_to_tray(self):
         """Nasconde la finestra e crea l'icona nella system tray."""
+        if self._closing or not TRAY_OK:
+            return
+        if self._tray_thread and self._tray_thread.is_alive():
+            self.root.withdraw()
+            return
         self.root.withdraw()
         # Crea un'icona semplice (cerchio colorato su sfondo scuro)
         size = 64
@@ -805,10 +1036,15 @@ class App:
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("✕  Esci", _quit),
         )
-        self._tray_icon = pystray.Icon("SkipeDeck", img, "SkipeDeck", menu)
-        self._tray_thread = threading.Thread(target=self._run_tray, name="tray", daemon=True)
-        self._tray_thread.start()
-        self._log("🔽 Minimizzato nella system tray — doppio clic sull'icona per riaprire")
+        try:
+            self._tray_icon = pystray.Icon("SkipeDeck", img, "SkipeDeck", menu)
+            self._tray_thread = threading.Thread(target=self._run_tray, name="tray", daemon=True)
+            self._tray_thread.start()
+            self._log("🔽 Minimizzato nella system tray — doppio clic sull'icona per riaprire")
+        except Exception as exc:
+            logger.exception("Impossibile inizializzare la system tray: %s", exc)
+            self._tray_icon = None
+            self._restore_from_tray()
 
     def _run_tray(self):
         try:
@@ -831,6 +1067,8 @@ class App:
         self.running = False
         if self._midi_stop is not None:
             self._midi_stop.set()
+        if hasattr(self, "_volume_worker"):
+            self._volume_worker.stop()
         try:
             if self._tray_icon is not None:
                 self._tray_icon.stop()
@@ -845,6 +1083,10 @@ class App:
                 self._tray_thread.join(timeout=2.0)
                 if self._tray_thread.is_alive():
                     logger.warning("Thread tray non terminato entro il timeout")
+            if hasattr(self, "_volume_worker"):
+                self._volume_worker.join(timeout=2.0)
+                if self._volume_worker._thread.is_alive():
+                    logger.warning("Worker audio non terminato entro il timeout")
         except Exception as e:
             logger.exception("Errore attendendo i thread: %s", e)
         try:
@@ -861,13 +1103,23 @@ class App:
         global PROFILES_FILE
         if PROFILES_FILE.exists():
             try:
-                data = json.loads(PROFILES_FILE.read_text())
-                self.profiles = data.get("profiles", {"inverted": {"note_map": {str(k): v for k, v in DEFAULT_NOTES.items()}, "cfg": {}, "knob_cc_map": {str(cc): k for cc, k in KNOB_CCS_DEFAULT.items()}}})
-                self.profile_assignments = data.get("assignments", {})
+                data = json.loads(PROFILES_FILE.read_text(encoding="utf-8"))
+                if not isinstance(data, dict):
+                    raise ValueError("La configurazione deve essere un oggetto JSON")
+                loaded_profiles = data.get("profiles", {})
+                if not isinstance(loaded_profiles, dict) or not loaded_profiles:
+                    loaded_profiles = {"inverted": {"note_map": {str(k): v for k, v in DEFAULT_NOTES.items()}, "cfg": {}, "knob_cc_map": {str(cc): k for cc, k in KNOB_CCS_DEFAULT.items()}}}
+                self.profiles = loaded_profiles
+                assignments = data.get("assignments", {})
+                self.profile_assignments = assignments if isinstance(assignments, dict) else {}
                 preferences = data.get("preferences", {})
+                if not isinstance(preferences, dict):
+                    preferences = {}
                 self.start_minimized = bool(preferences.get("start_minimized", False))
                 self.launch_at_startup = bool(preferences.get("launch_at_startup", False))
                 self.current_profile = data.get("current", "inverted")
+                if self.current_profile not in self.profiles:
+                    self.current_profile = next(iter(self.profiles))
                 if self.current_profile in self.profiles:
                     profile_data = self.profiles[self.current_profile]
                     note_map_raw = profile_data.get("note_map", {})
@@ -883,10 +1135,15 @@ class App:
         global KNOB_CCS
         KNOB_CCS.clear()
         knob_map = self.profiles.get(self.current_profile, {}).get("knob_cc_map", {})
-        if knob_map:
+        if isinstance(knob_map, dict) and knob_map:
             for cc_str, k_id in knob_map.items():
-                KNOB_CCS[int(cc_str)] = k_id
-        else:
+                try:
+                    cc = int(cc_str)
+                    if 0 <= cc <= 127 and isinstance(k_id, str) and k_id in {f"k{i}" for i in range(6)}:
+                        KNOB_CCS[cc] = k_id
+                except (TypeError, ValueError):
+                    logger.warning("Mappatura CC non valida ignorata: %r -> %r", cc_str, k_id)
+        if not KNOB_CCS:
             KNOB_CCS.update(KNOB_CCS_DEFAULT)
 
     def _save_knob_cc_map(self):
@@ -1033,13 +1290,17 @@ class App:
             if data["name"] == selected_name:
                 self.current_model = key
                 break
-        MODEL_FILE.write_text(self.current_model)
+        try:
+            self._atomic_write_text(MODEL_FILE, self.current_model)
+        except OSError as exc:
+            logger.warning("Impossibile salvare il modello selezionato: %s", exc)
         
         if self.current_model in self.profiles and self.current_model != self.current_profile:
             self._switch_profile(self.current_model)
             self._refresh_profile_combo()
         
         self.coordinates, self.knob_coordinates = load_coords_for_model(self.current_model)
+        self._update_knob_button_positions()
         
         try:
             model_data = MODELS[self.current_model]
@@ -1098,16 +1359,13 @@ class App:
         for c in range(2):
             k_frame.columnconfigure(c, weight=1)
 
-        knob_layout = [
-            ("k0", 0, 0), ("k1", 0, 1),
-            ("k2", 1, 0), ("k3", 1, 1),
-            ("k4", 2, 0), ("k5", 2, 1)
-        ]
-        for idx, (k_id, row, col) in enumerate(knob_layout):
-            b = tk.Button(k_frame, text=f"MANOPOLA {idx+1}\n[Inattiva]", bg="#222", fg="#888",
-                          font=("Helvetica",8), bd=2, relief="groove", command=lambda k=k_id, n=f"Manopola {idx+1}": self._sel(k, n))
-            b.grid(row=row, column=col, sticky="nsew", padx=3, pady=3)
+        for k_id in sorted((f"k{i}" for i in range(6)), key=lambda key: int(key[1:])):
+            logical_number = int(k_id[1:]) + 1
+            b = tk.Button(k_frame, text=f"MANOPOLA {logical_number}\n[Inattiva]", bg="#222", fg="#888",
+                          font=("Helvetica",8), bd=2, relief="groove",
+                          command=lambda k=k_id, n=f"Manopola {logical_number}": self._sel(k, n))
             self.knob_btns[k_id] = b
+        self._update_knob_button_positions()
 
         disclaimer = tk.Label(k_frame, text="⚠️ I tasti CTRL BANK, PAD BANK,\nFULL LEVEL, PROG SELECT, NR CONFIG,\nNOTE REPEAT non inviano segnali MIDI.\nNon sono utilizzabili.",
                               bg="#141419", fg="#ffaa00", font=("Helvetica",7), justify="left")
@@ -1162,6 +1420,13 @@ class App:
 
         self._help = tk.Label(right, text="", fg="#aaa", bg="#1a1a26", font=("",8), wraplength=280, justify="left")
         self._help.pack(anchor="w", pady=5)
+        self._volume_mode_var = tk.StringVar(value="absolute")
+        self._volume_mode_row = tk.Frame(right, bg="#1a1a26")
+        tk.Label(self._volume_mode_row, text="Modalità manopola volume:", fg="#bbb", bg="#1a1a26").pack(side="left")
+        self._volume_mode_combo = ttk.Combobox(
+            self._volume_mode_row, textvariable=self._volume_mode_var,
+            values=("Assoluta (CC 0–127)", "Relativa (a passi)"), state="readonly", width=23)
+        self._volume_mode_combo.pack(side="left", padx=4)
 
         btn_f = tk.Frame(right, bg="#1a1a26")
         btn_f.pack(anchor="w", pady=6)
@@ -1220,6 +1485,14 @@ class App:
 
         self._refresh_all_assignments()
         self._update_profile_indicator()
+
+    def _update_knob_button_positions(self):
+        """Posiziona i pulsanti secondo le coordinate del modello, senza rinumerarli."""
+        for k_id, row, col in knob_layout_for_coordinates(
+                self.knob_coordinates, self.current_model):
+            btn = self.knob_btns.get(k_id)
+            if btn:
+                btn.grid(row=row, column=col, sticky="nsew", padx=3, pady=3)
 
     def _refresh_all_assignments(self):
         for key in list(self.coordinates.keys()):
@@ -1321,9 +1594,13 @@ class App:
     def _save_coordinates(self):
         pad_file = BASE_DIR / f"pad_coordinates_{self.current_model}.json"
         knob_file = BASE_DIR / f"knob_coordinates_{self.current_model}.json"
-        pad_file.write_text(json.dumps({k: list(v) for k, v in self.coordinates.items()}, indent=2))
-        knob_file.write_text(json.dumps({k: list(v) for k, v in self.knob_coordinates.items()}, indent=2))
-        self._log(f"Coordinate salvate per modello: {self.current_model}")
+        try:
+            self._atomic_write_text(pad_file, json.dumps({k: list(v) for k, v in self.coordinates.items()}, indent=2))
+            self._atomic_write_text(knob_file, json.dumps({k: list(v) for k, v in self.knob_coordinates.items()}, indent=2))
+            self._log(f"Coordinate salvate per modello: {self.current_model}")
+        except OSError as exc:
+            logger.exception("Impossibile salvare coordinate modello %s: %s", self.current_model, exc)
+            messagebox.showerror("Errore coordinate", f"Impossibile salvare le coordinate:\n{exc}")
 
     def _on_canvas_click(self, event):
         x, y = event.x, event.y
@@ -1461,6 +1738,7 @@ class App:
         self._name.set(cfg.get("label", ""))
         self._action.set(cfg.get("action", "— nessuna —"))
         self._val.set(cfg.get("value", ""))
+        self._volume_mode_var.set("Relativa (a passi)" if cfg.get("knob_mode") == "relative" else "Assoluta (CC 0–127)")
         self._on_action()
         self._ok_btn.config(state="normal")
         self._del_btn.config(state="normal")
@@ -1479,6 +1757,11 @@ class App:
             self._help.config(text="⚠️ I PAD non supportano movimenti rotativi Trimmer.", fg="#e74c3c")
         else:
             self._help.config(text="")
+        if (a == "Trimmer: Volume OS (Su/Giù)" and self.selected
+                and self.selected.startswith("k")):
+            self._volume_mode_row.pack(anchor="w", fill="x", pady=(0, 4))
+        else:
+            self._volume_mode_row.pack_forget()
         if a == "— nessuna —" or is_trimmer:
             self._val_entry.config(state="disabled")
         elif a == "Apri applicazione":
@@ -1503,7 +1786,10 @@ class App:
         a = self._action.get()
         v = self._val.get().strip()
         lbl = self._name.get().strip() or a
-        self.cfg[self.selected] = {"label": lbl, "action": a, "value": v}
+        assignment = {"label": lbl, "action": a, "value": v}
+        if self.selected.startswith("k") and a == "Trimmer: Volume OS (Su/Giù)":
+            assignment["knob_mode"] = ("relative" if self._volume_mode_var.get().startswith("Relativa") else "absolute")
+        self.cfg[self.selected] = assignment
         self._save_profiles()
         self._refresh_btn(self.selected)
         self._log(f"Assegnato {self.selected} → {lbl} [{self.current_profile}]")
@@ -1583,29 +1869,68 @@ class App:
             self._status(False, f"Errore MIDI: {e}")
 
     def _midi_loop(self, dev_id, dev_name, stop_event):
-        port = None
-        try:
-            port = pmidi.Input(dev_id)
-            self._post_ui(self._status, True, f"Connesso a: {dev_name}")
-            while not stop_event.is_set():
-                if port.poll():
-                    for ev in port.read(64):
-                        self._post_ui(self._handle_safe_midi, ev)
-                stop_event.wait(0.005)
-        except Exception as e:
-            logger.exception("Errore worker MIDI per %s: %s", dev_name, e)
-            self._post_ui(self._status, False, f"Errore: {e}")
-        finally:
-            if port is not None:
-                try:
-                    port.close()
-                except Exception as e:
-                    logger.exception("Errore chiusura porta MIDI %s: %s", dev_name, e)
-            if self._midi_stop is stop_event:
-                self.running = False
+        """Legge MIDI e ritenta la porta in caso di disconnessione/rimozione USB."""
+        backoff = 0.5
+        while not stop_event.is_set():
+            port = None
+            try:
+                # Aggiorna l'indice in caso il backend riassegni gli ID dopo hot-plug.
+                current_id = None
+                for index in range(pmidi.get_count()):
+                    info = pmidi.get_device_info(index)
+                    if info[2] and info[1].decode("utf-8", "replace") == dev_name:
+                        current_id = index
+                        break
+                if current_id is None:
+                    self._post_ui(self._status, False, f"Dispositivo assente: {dev_name} (nuovo tentativo)")
+                    stop_event.wait(backoff)
+                    backoff = min(5.0, backoff * 1.6)
+                    continue
+                port = pmidi.Input(current_id)
+                self._post_ui(self._status, True, f"Connesso a: {dev_name}")
+                backoff = 0.5
+                next_device_check = time.monotonic() + 2.0
+                while not stop_event.is_set():
+                    if port.poll():
+                        for ev in port.read(64):
+                            self._post_ui(self._handle_safe_midi, ev)
+                    if time.monotonic() >= next_device_check:
+                        still_present = False
+                        for index in range(pmidi.get_count()):
+                            info = pmidi.get_device_info(index)
+                            if info[2] and info[1].decode("utf-8", "replace") == dev_name:
+                                still_present = True
+                                break
+                        if not still_present:
+                            raise OSError("dispositivo MIDI rimosso")
+                        next_device_check = time.monotonic() + 2.0
+                    stop_event.wait(0.005)
+            except Exception as exc:
+                if not stop_event.is_set():
+                    logger.exception("Errore MIDI/hot-plug per %s; nuovo tentativo: %s", dev_name, exc)
+                    self._post_ui(self._status, False, f"MIDI disconnesso: {dev_name}; riconnessione…")
+                    stop_event.wait(backoff)
+                    backoff = min(5.0, backoff * 1.6)
+            finally:
+                if port is not None:
+                    try:
+                        port.close()
+                    except Exception as exc:
+                        logger.exception("Errore chiusura porta MIDI %s: %s", dev_name, exc)
+        if self._midi_stop is stop_event:
+            self.running = False
 
     def _handle_safe_midi(self, ev):
-        status, d1, d2 = ev[0][0] & 0xF0, ev[0][1], ev[0][2]
+        try:
+            message = ev[0]
+            if len(message) < 3:
+                return
+            status, d1, d2 = int(message[0]) & 0xF0, int(message[1]), int(message[2])
+            if not (0 <= d1 <= 127 and 0 <= d2 <= 127):
+                return
+        except (TypeError, ValueError, IndexError, KeyError):
+            logger.debug("Evento MIDI malformato ignorato: %r", ev)
+            return
 
         if status == 0x90 and d2 > 0:
             if self.learn and self.selected and self.selected.startswith("p"):
@@ -1621,7 +1946,8 @@ class App:
             if key:
                 self._flash_pad_on(key)
                 if key in self.cfg:
-                    self._exec_pad(key)
+                    threading.Thread(target=self._exec_pad, args=(key,),
+                                     name="azione-pad", daemon=True).start()
 
         elif status == 0x80 or (status == 0x90 and d2 == 0):
             key = self.note_map.get(d1)
@@ -1651,11 +1977,17 @@ class App:
                     delta = d2 - last_val
                     if d2 == 127: delta = 4
                     elif d2 == 0: delta = -4
-                    if delta != 0:
-                        if cfg.get("action") == "Trimmer: Volume OS (Su/Giù)":
-                            logger.info("Volume CC: cc=%d knob=%s value=%d previous=%d delta=%d",
-                                        d1, k, d2, last_val, delta)
-                        self._exec_knob(k, delta, max(1, min(10, abs(delta))))
+                    if cfg.get("action") == "Trimmer: Volume OS (Su/Giù)":
+                        if cfg.get("knob_mode", "absolute") == "relative":
+                            relative = decode_relative_cc(d2)
+                            if relative:
+                                self._volume_worker.submit_relative(relative)
+                        else:
+                            self._volume_worker.submit_absolute(d2)
+                    elif delta != 0:
+                        threading.Thread(target=self._exec_knob,
+                                         args=(k, delta, max(1, min(10, abs(delta)))),
+                                         name="azione-knob", daemon=True).start()
                 else:
                     logger.debug("CC ricevuto ma knob %s (CC %d) senza azione configurata: value=%d",
                                  k, d1, d2)
@@ -1716,10 +2048,8 @@ class App:
         try:
             self._log(f"🎛️ KNOB ROTATE: {cfg.get('label')} ({key.upper()}) delta={delta} [{self.current_profile}]")
             if action == "Trimmer: Volume OS (Su/Giù)":
-                media_key = "volumeup" if delta > 0 else "volumedown"
-                logger.info("Esecuzione volume OS: knob=%s delta=%d media_key=%s repeats=%d",
-                            key, delta, media_key, repeats)
-                _press_media(media_key, repeats)
+                # Chiamata compatibile per invocazioni legacy: interpreta il delta come relativo.
+                self._volume_worker.submit_relative(delta)
             elif action == "Trimmer: Player Video YouTube/VLC":
                 _press_hotkey("right" if delta > 0 else "left", repeats)
             elif action == "Trimmer: Scorrimento Pagine":
@@ -1764,7 +2094,7 @@ class App:
         if not p:
             return
         try:
-            data = json.loads(Path(p).read_text())
+            data = json.loads(Path(p).read_text(encoding="utf-8"))
             if "profiles" in data:
                 self.profiles = data.get("profiles", {})
                 self.profile_assignments = data.get("assignments", {})
@@ -1794,17 +2124,37 @@ class App:
             return
         self.profiles[self.current_profile] = {"note_map": {str(k): v for k, v in self.note_map.items()}, "cfg": dict(self.cfg)}
         self._save_knob_cc_map()
-        data = {"profiles": self.profiles, "assignments": self.profile_assignments, "current": self.current_profile}
-        Path(p).write_text(json.dumps(data, indent=2, ensure_ascii=False))
+        data = {"profiles": self.profiles, "assignments": self.profile_assignments,
+                "current": self.current_profile,
+                "preferences": {"start_minimized": self.start_minimized,
+                                "launch_at_startup": self.launch_at_startup}}
+        self._atomic_write_text(Path(p), json.dumps(data, indent=2, ensure_ascii=False))
         self._log("Configurazione esportata.")
 
 
+def _enable_windows_dpi_awareness():
+    """Abilita il ridimensionamento DPI per-processo su Windows recenti."""
+    if sys.platform != "win32":
+        return
+    try:
+        # PROCESS_PER_MONITOR_DPI_AWARE (2); fallback compatibile con Windows meno recenti.
+        result = _ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        if result not in (0, -2147024891):  # S_OK / già impostato
+            logger.debug("SetProcessDpiAwareness ha restituito %s", result)
+    except (AttributeError, OSError):
+        try:
+            _ctypes.windll.user32.SetProcessDPIAware()
+        except (AttributeError, OSError):
+            logger.debug("DPI awareness non disponibile")
+
+
 if __name__ == "__main__":
+    _enable_windows_dpi_awareness()
     if not MIDI_OK:
         root = tk.Tk()
         root.withdraw()
         messagebox.showerror("Dipendenza mancante",
-                             "Installa pygame:\n\npython -m pip install pygame pyautogui pillow pynput")
+                             "Installa le dipendenze:\n\npython -m pip install -r requirements.txt")
         sys.exit(1)
     import pygame
     root = tk.Tk()
